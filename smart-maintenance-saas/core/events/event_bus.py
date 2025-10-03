@@ -1,123 +1,94 @@
-"""
-Event Bus for inter-agent communication in Smart Maintenance SaaS.
+"""Event bus utilities for intra-application communication."""
 
-This module provides a simple, in-memory event bus for asynchronous communication
-between different components and agents in the system. Events are published by
-type and can be subscribed to by multiple handlers.
-"""
+from __future__ import annotations
 
 import asyncio
 import inspect
 import logging
-from typing import Any, Callable, Dict, List, Union
+from typing import Any, Callable, Dict, List
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Type alias for event handlers
 EventHandler = Callable[[Any], Any]
 
 
 class EventBus:
+    """A lightweight publish/subscribe implementation used by agents.
+
+    The bus executes handlers concurrently using :func:`asyncio.gather`. This
+    keeps event handling responsive, but callers should be aware that handlers
+    are not executed in a deterministic order. Sequential execution would make
+    debugging simpler at the cost of throughput; we opt for concurrency here to
+    maximise responsiveness while still isolating handler failures.
     """
-    A simple in-memory event bus for asynchronous inter-agent communication.
-    
-    This implementation supports:
-    - Subscribing handlers to specific event types
-    - Publishing events to all subscribed handlers
-    - Asynchronous event handling
-    - Basic error handling and logging
-    
-    Future enhancements will include Redis/Kafka integration.
-    """
-    
-    def __init__(self):
-        """Initialize the EventBus with an empty subscribers dictionary."""
+
+    def __init__(self) -> None:
         self._subscribers: Dict[str, List[EventHandler]] = {}
         self._lock = asyncio.Lock()
-    
+
     async def subscribe(self, event_type: str, handler: EventHandler) -> None:
-        """
-        Subscribe a handler to a specific event type.
-        
-        Args:
-            event_type: The type of event to subscribe to (string identifier)
-            handler: Callable that will be invoked when the event is published
-        """
+        """Subscribe a handler to a specific event type."""
+
         async with self._lock:
-            if event_type not in self._subscribers:
-                self._subscribers[event_type] = []
-            
-            # Avoid duplicate subscriptions
-            if handler not in self._subscribers[event_type]:
-                self._subscribers[event_type].append(handler)
-                logger.info(f"Handler subscribed to event type: {event_type}")
-    
+            handlers = self._subscribers.setdefault(event_type, [])
+            if handler not in handlers:
+                handlers.append(handler)
+                logger.info("Handler %s subscribed to event '%s'", handler, event_type)
+
     async def unsubscribe(self, event_type: str, handler: EventHandler) -> bool:
-        """
-        Unsubscribe a handler from a specific event type.
-        
-        Args:
-            event_type: The type of event to unsubscribe from
-            handler: The handler to remove from subscribers
-            
-        Returns:
-            bool: True if handler was removed, False otherwise
-        """
+        """Unsubscribe a handler from a specific event type."""
+
         async with self._lock:
-            if event_type in self._subscribers and handler in self._subscribers[event_type]:
-                self._subscribers[event_type].remove(handler)
-                logger.info(f"Handler unsubscribed from event type: {event_type}")
+            handlers = self._subscribers.get(event_type)
+            if handlers and handler in handlers:
+                handlers.remove(handler)
+                if not handlers:
+                    self._subscribers.pop(event_type, None)
+                logger.info("Handler %s unsubscribed from event '%s'", handler, event_type)
                 return True
-            return False
-    
+        return False
+
     async def publish(self, event_type: str, data: Any = None) -> None:
-        """
-        Publish an event to all subscribed handlers.
-        
-        Args:
-            event_type: The type of event being published
-            data: The event data to be passed to handlers
-        """
-        if event_type not in self._subscribers:
-            logger.debug(f"No subscribers found for event type: {event_type}")
-            return
-        
-        # Get handlers while holding the lock, then release for execution
-        handlers = []
+        """Publish an event to all subscribed handlers."""
+
         async with self._lock:
-            handlers = self._subscribers[event_type].copy()
-        
-        # Create tasks for all handlers
-        tasks = []
-        for handler in handlers:
-            task = asyncio.create_task(self._call_handler(handler, data))
-            tasks.append(task)
-        
-        # Wait for all handlers to complete
+            handlers = list(self._subscribers.get(event_type, []))
+
+        if not handlers:
+            logger.debug("No subscribers for event '%s'", event_type)
+            return
+
+        tasks = [
+            asyncio.create_task(self._invoke_handler(handler, event_type, data))
+            for handler in handlers
+        ]
+
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-            logger.debug(f"Published event {event_type} to {len(tasks)} handlers")
-    
-    async def _call_handler(self, handler: EventHandler, data: Any) -> None:
-        """
-        Call a handler with the given data, handling async and sync functions appropriately.
-        
-        Args:
-            handler: The handler function to call
-            data: The data to pass to the handler
-        """
+            logger.debug(
+                "Published event '%s' to %d handlers", event_type, len(tasks)
+            )
+
+    async def _invoke_handler(
+        self, handler: EventHandler, event_type: str, data: Any
+    ) -> None:
+        """Call a handler and ensure failures are logged with context."""
+
         try:
             if inspect.iscoroutinefunction(handler):
-                # Handler is async, await it
                 await handler(data)
             else:
-                # Handler is sync, run in thread pool
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(None, lambda: handler(data))
-        except Exception as e:
-            logger.error(f"Error in event handler: {str(e)}", exc_info=True)
+        except Exception as exc:  # pragma: no cover - log message validated in tests
+            logger.error(
+                "Error handling event '%s' with handler %r and data %r: %s",
+                event_type,
+                handler,
+                data,
+                exc,
+                exc_info=True,
+            )
 
 
 # Singleton instance for application-wide use
