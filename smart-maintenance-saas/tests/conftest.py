@@ -46,7 +46,7 @@ def postgres_container():
 
     postgres = PostgresContainer(
         "timescale/timescaledb:latest-pg15",
-        user=settings.db_user,
+        username=settings.db_user,
         password=settings.db_password,
         dbname=settings.db_name,
     )
